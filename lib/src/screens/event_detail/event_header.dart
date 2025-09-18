@@ -24,7 +24,10 @@ class EventHeader extends StatelessWidget {
           children: [
             const Icon(Icons.key, size: 18),
             const SizedBox(width: 6),
-            Text('Key: ${event.key}'),
+            Expanded(
+              // <-- add
+              child: Text('Key: ${event.key}', overflow: TextOverflow.ellipsis),
+            ),
             const SizedBox(width: 16),
             const Icon(Icons.person_pin, size: 18),
             const SizedBox(width: 6),

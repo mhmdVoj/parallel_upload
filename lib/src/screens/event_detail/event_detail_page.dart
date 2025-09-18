@@ -79,6 +79,7 @@ class _EventDetailPageState extends State<EventDetailPage>
     if (_api == null) return;
     setState(() => _picking = true);
     try {
+      final useBg = _c.shouldUseBackground();
       final picked = await _c.pickImages();
       if (picked.isEmpty) {
         if (mounted) {
@@ -92,16 +93,18 @@ class _EventDetailPageState extends State<EventDetailPage>
       setState(() => _tasks.clear());
 
       // Build uploader with callback for UI updates
-      _c.buildUploader(onUpdate: (t) {
-        final i = _tasks.indexWhere((x) => x.id == t.id);
-        setState(() {
-          if (i == -1) {
-            _tasks.add(t);
-          } else {
-            _tasks[i] = t;
-          }
-        });
-      });
+      _c.buildUploader(
+          onUpdate: (t) {
+            final i = _tasks.indexWhere((x) => x.id == t.id);
+            setState(() {
+              if (i == -1) {
+                _tasks.add(t);
+              } else {
+                _tasks[i] = t;
+              }
+            });
+          },
+          forceBg: useBg);
 
       await _c.enqueue(picked);
     } catch (e) {

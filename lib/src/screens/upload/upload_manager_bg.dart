@@ -2,23 +2,16 @@
 import 'dart:io';
 import 'package:uuid/uuid.dart';
 import 'package:path/path.dart' as p;
+import 'dart:convert' as convert;
 import 'package:path_provider/path_provider.dart';
 import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:file_picker/file_picker.dart';
-
-// Use alias to avoid name clashes with your own UploadTask
 import 'package:background_downloader/background_downloader.dart' as bd;
 
 import '../../../data/network/api_client.dart';
 import 'i_upload_manager.dart';
 import 'upload_model.dart' as um;
 
-/// Background upload manager that delegates work to [background_downloader].
-///
-/// Features:
-/// - Persists uploads across app restarts (iOS URLSession / Android WorkManager).
-/// - Updates UI tasks ([um.UploadTask]) through the [onUpdate] callback.
-/// - Requires iOS/Android with background modes; not supported on Web.
 class BackgroundUploadManager implements IUploadManager {
   final ApiClient api;
   final String baseUrl, endpoint, eventKey;
@@ -83,6 +76,89 @@ class BackgroundUploadManager implements IUploadManager {
     return {'Authorization': 'Bearer $at'};
   }
 
+  Future<bd.Auth> _buildAuth() async {
+    // قبل از ساخت Auth، اگر لازم است accessToken را تازه کن
+    await api.refreshIfStale(threshold: 0.60);
+    final t = await api.fresh.token;
+    final at = t?.accessToken ?? '';
+    final rt = t?.refreshToken ?? '';
+    if (at.isEmpty || rt.isEmpty) {
+      throw StateError('Missing access/refresh token');
+    }
+
+    final expiry =
+        _jwtExpiry(at) ?? DateTime.now().add(const Duration(minutes: 10));
+    return bd.Auth(
+      accessToken: at,
+      accessHeaders: {
+        'Authorization': 'Bearer {accessToken}'
+      }, // 👈 جایگذاری خودکار
+      refreshToken: rt,
+      refreshUrl: '$baseUrl/Identity/refresh-token', // 👈 endpoint شما
+      accessTokenExpiryTime: expiry,
+      onAuth: _onAuthRefresh, // 👈 کال‌بک سفارشی
+    );
+  }
+
+  DateTime? _jwtExpiry(String jwt) {
+    try {
+      final parts = jwt.split('.');
+      if (parts.length != 3) return null;
+      String norm(String s) => s
+          .padRight(s.length + (4 - s.length % 4) % 4, '=')
+          .replaceAll('-', '+')
+          .replaceAll('_', '/');
+      final payload =
+          convert.utf8.decode(convert.base64Url.decode(norm(parts[1])));
+      final map = convert.jsonDecode(payload) as Map<String, dynamic>;
+      final exp = (map['exp'] as num?)?.toInt();
+      if (exp == null) return null;
+      return DateTime.fromMillisecondsSinceEpoch(exp * 1000, isUtc: true)
+          .toLocal();
+    } catch (_) {
+      return null;
+    }
+  }
+
+  @pragma('vm:entry-point')
+  Future<bd.Task?> _onAuthRefresh(bd.Task original) async {
+    final auth = original.options?.auth;
+    final url = auth?.refreshUrl;
+    final rt = auth?.refreshToken;
+    if (auth == null || url == null || rt == null || rt.isEmpty)
+      return original;
+
+    try {
+      final resp = await bd.FileDownloader().request(
+        bd.Request(
+          url: url,
+          headers: {'Content-Type': 'application/json'},
+          post: convert.jsonEncode({'refreshToken': rt}),
+        ),
+      );
+
+      if (resp.statusCode == 200) {
+        final root = convert.jsonDecode(resp.body) as Map<String, dynamic>;
+        final map = root['data'] is Map<String, dynamic>
+            ? root['data'] as Map<String, dynamic>
+            : root;
+
+        final newAT = map['accessToken'] as String?;
+        final newRT = (map['refreshToken'] as String?) ?? rt;
+
+        if (newAT != null && newAT.isNotEmpty) {
+          auth.accessToken = newAT;
+          auth.refreshToken = newRT;
+          auth.accessTokenExpiryTime = _jwtExpiry(newAT) ??
+              DateTime.now().add(const Duration(minutes: 10));
+        }
+      }
+    } catch (_) {
+      // در بدترین حالت، بدون رفرش ادامه می‌دهد و اگر 401 شود، تسک fail می‌شود
+    }
+    return original; // اصل تسک را برگردان (Auth درجا آپدیت شده)
+  }
+
   /// Ensure the file exists in app's temporary directory.
   /// For in-memory files (bytes), writes them out to a temp file.
   Future<String> _ensureLocal(PlatformFile f) async {
@@ -102,6 +178,7 @@ class BackgroundUploadManager implements IUploadManager {
 
     await bd.FileDownloader().start();
     final headers = await _authHeaders();
+    final auth = await _buildAuth();
 
     for (final f in files) {
       // Create and store the UI task
@@ -119,7 +196,8 @@ class BackgroundUploadManager implements IUploadManager {
         baseDirectory: bd.BaseDirectory.temporary,
         fields: {'EventKey': eventKey},
         fileField: 'Photos',
-        headers: headers,
+        //headers: headers,
+        options: bd.TaskOptions(auth: auth),
         updates: bd.Updates.statusAndProgress,
         taskId: id, // keep consistent with our UI model
       );
